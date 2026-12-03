@@ -6,6 +6,7 @@ General backend rulebook for **every codebase I build or review**, for any produ
 2. **Auditing an existing codebase**: walk the checklist in section 18, rank findings by severity, fix them, and test each fix (section 16).
 3. **Structuring any backend the way I do**: Part II (sections 20 to 39) describes my house architecture and design patterns (layers, config, clients, services, errors, tasks, API, Redis state, Docker, tests, docs), extracted from my FastAPI + Huey + Redis projects. When an AI builds or extends a backend for me it must follow Part II as well as Part I.
 4. **Reusing my own code and infrastructure**: Part III (sections 40 to 45) points to my reusable module library (`python-playground`), my hardened compose templates (`Compose-Files`), and the rules for logging, debugging and production. **Always check them before writing new code.**
+5. **Standard features decided once**: Part IV (sections 46 to 55) fixes how pagination, filtering, searching, ordering, grouping, caching, rate limiting, static assets, file handling and logging are done, which libraries to prefer per stack, and the order of preference (my modules, framework built-ins, a maintained library, then self-written).
 
 It was distilled from real audits and fixes of a Flask + MongoDB + MQTT scheduler (long-running process) and a Flask + MongoDB + EMQX web panel (Vercel serverless). Examples use Python/Flask/Mongo, but every rule is stack-independent; section 17 adds Flask, FastAPI and Django notes. The sibling file `THEME.md` covers front-end design.
 
@@ -774,6 +775,172 @@ Public traffic goes through **Caddy** (repo `CI-CD-template`): one site block pe
 6. Test with fakes and throwaway infrastructure, add tests, run lint, look at real behaviour (section 16, 33, 43).
 7. Update AGENTS.md, README, `.env.sample` and the Learned pitfalls in the same change; offer to back-port reusable modules to `python-playground`.
 8. Report what changed, what was tested (with counts), what the user must do next.
+
+---
+
+# Part IV. Standard feature toolkit (decided once, never re-invented)
+
+Common backend features are **solved before the task starts**. Do not design pagination, rate limiting, caching, filtering, search, sorting, grouping, static serving or logging from scratch each time. Follow this order for every capability:
+
+1. **My own code first**: the project's existing helpers, then `python-playground` modules and my newest projects (section 40): `RedisCache`, the `rate()` dependency, `safe_path`, `RevalidatingStaticFiles`, `request_sync`, the logger.
+2. **The framework's built-in or first-party feature** (FastAPI dependencies and `StaticFiles`, Flask extensions, Django's cache/paginator/ORM).
+3. **A modern, maintained, popular library** for that framework (check `pyproject.toml` first: if the project already uses one for the job, use it; otherwise check the last release date, maintenance, licence and that it supports the project's Python and framework versions; add it with `uv add`, pinned in the lockfile).
+4. **Write it myself** only when none of the above fits, following the pattern in this part, with tests. Keep the dependency footprint small: do not add a library for ten lines of code.
+
+## 46. Library picker (by capability and stack)
+
+| Capability | FastAPI | Flask | Django | Notes |
+|---|---|---|---|---|
+| Validation / schemas | pydantic v2 (built in) | pydantic or marshmallow | forms / DRF serializers | whitelist fields (section 5) |
+| Pagination | `fastapi-pagination` or the pattern in 47 | `Flask-SQLAlchemy.paginate`, or the pattern in 47 | `django.core.paginator`, DRF `PageNumberPagination` / `CursorPagination` | caps, stable order, envelope |
+| Filtering / ordering | pydantic query model + whitelist (48) | `webargs`/pydantic + whitelist | `django-filter`, DRF `OrderingFilter`/`SearchFilter` | never trust field names |
+| Search | DB full-text (Postgres `tsvector`, Mongo text index, SQLite FTS5), Qdrant for semantic search, Meilisearch/OpenSearch when search is a product feature | same | `django.contrib.postgres.search` | section 49 |
+| Rate limiting | my `rate()` dependency (shared store), `slowapi`, `fastapi-limiter` (Redis) | `Flask-Limiter` (Redis/Mongo storage) or the shared-store limiter in 7 | DRF throttling, `django-ratelimit` | **storage must be shared** on multi-process or serverless |
+| Caching | my `RedisCache` (playground), `fastapi-cache2`, `cachetools` for in-process TTL | `Flask-Caching` (Redis), `cachetools` | Django cache framework (Redis backend) | section 50 |
+| HTTP client | `httpx` (+ `tenacity`) via my `request_sync`/`request_async` | same | same | timeouts, retries (section 11) |
+| Background jobs | Huey (default), FastAPI `BackgroundTasks` only for tiny non-critical work | Huey, APScheduler for single-process cron | Celery or Huey | section 28 |
+| Auth / sessions | `pyjwt` or `authlib`, `passlib`/`bcrypt` or `argon2-cffi` | same + `Flask-Login` if needed | built in | section 4 |
+| ORM / DB access | SQLAlchemy 2 + Alembic, PyMongo (sync or its async client), my `MongoUtil` | same | Django ORM + migrations | indexes and migrations are code (section 6) |
+| Static files | `StaticFiles` subclass (51), Caddy/CDN in production | `static_folder`, Caddy/CDN | WhiteNoise, `collectstatic`, CDN | section 51 |
+| Templates | Jinja2 (`Jinja2Templates`) | Jinja2 | Django templates or Jinja2 backend | THEME.md: inheritance |
+| JSON speed | `orjson` response class when payloads are large | `orjson` | n/a | optional |
+| Logging | **my logger module** (section 42), never ad-hoc | same | same | `structlog` only if a project already uses it |
+| Metrics / errors | `prometheus-client`, `sentry-sdk` (optional, ask first) | same | same | no secrets in events |
+| Quality | `ruff`, `pytest`, `httpx`/test client, `fakeredis`, `pip-audit`, `bandit` | same | same | section 33 |
+
+PyMongo now ships an async client; use it for new async code instead of `motor` unless the project already uses `motor`.
+
+## 47. Pagination
+
+- **Every list endpoint is paginated.** No unbounded lists, ever (a request must not be able to pull a whole collection).
+- Query params (`THEME.md` section 3: view state lives in the query string): `page` (1-based) and `page_size` (default 20, **max 100**, clamp or 422), or for large/changing data `cursor` + `limit`.
+- **Offset pagination** (`page`/`page_size`) for admin tables and small data: always with a **stable `ORDER BY`** (add a unique tie-breaker such as `id`/`_id`), otherwise pages overlap or skip.
+- **Cursor (keyset) pagination** for feeds, logs and anything big or live: the cursor encodes the last sort key + id (urlsafe base64 JSON, optionally signed); query `WHERE (sort_key, id) < (:k, :id) ORDER BY sort_key DESC, id DESC LIMIT n+1`; the extra row tells `has_more`. Mongo: `{"_id": {"$lt": last_id}}` with `sort=[("_id", -1)]`. Redis zset: `ZRANGE ... BYSCORE`/`LIMIT`. Never `SKIP` huge offsets.
+- **Response envelope** (same everywhere):
+
+```json
+{ "items": [...], "page": 1, "page_size": 20, "total": 137, "pages": 7,
+  "next": "/api/things?page=2&page_size=20", "prev": null }
+```
+  Cursor variant: `{"items": [...], "next_cursor": "eyJ...", "has_more": true}`. `total` is optional on huge tables (count is expensive: cache it briefly or omit it).
+- HTML pages: real links (`?page=2`), numbered pager with prev/next, `rel="next"`; the page number lives in the URL.
+- Helper (build once per project, `modules/pagination.py` or a `models/paging.py` like mst-ytdl's shared page caps):
+
+```python
+class PageParams(BaseModel):
+    page: int = Field(1, ge=1)
+    page_size: int = Field(20, ge=1, le=100)
+    @property
+    def offset(self) -> int: return (self.page - 1) * self.page_size
+```
+- Tests: first/last page, out-of-range page (empty items, 200), size cap, stable order across pages, tie-breaker.
+
+## 48. Filtering, searching, ordering, grouping (one consistent query language)
+
+Conventions for every list endpoint (so front ends and agents never guess):
+
+| Need | Query param | Example |
+|---|---|---|
+| Exact filter | field name | `?status=open&owner=me` |
+| Operators | suffix `__gt __gte __lt __lte __ne __in __contains` | `?age__gte=18&created__lt=2026-12-01`, `?id__in=1,2,3` |
+| Text search | `q` | `?q=invoice` (searches a fixed whitelist of fields) |
+| Ordering | `sort` (comma list, `-` for descending) | `?sort=-created_at,name` |
+| Date range | `from`, `to` (ISO 8601, product time zone) | `?from=2026-12-01&to=2026-12-31` |
+| Grouping/aggregation | `group_by` + `agg` | `?group_by=status` -> counts; `?group_by=day&agg=sum:amount` |
+| Pagination | `page`, `page_size` / `cursor` | section 47 |
+
+Rules:
+- **Whitelist** filterable, sortable, searchable and groupable fields per endpoint (a dict of `public_name -> column/path`). Never pass user field names into the ORM, SQL, or Mongo query keys (operator and field-path injection, section 5). Unknown params: 422 with the allowed list.
+- Parse with a **pydantic query model** (FastAPI `Depends(Filters)`), `webargs`/pydantic (Flask), `django-filter` (Django). Coerce types, validate enums and ranges, clamp limits.
+- **Always a deterministic default order** (newest first) plus a tie-breaker; sorting by an unindexed field on a big table needs an index or a cap.
+- Build the query in the **service/repository layer**, not in the router; routers pass the validated filter object.
+- Values reach the database only as bound parameters (SQL) or values (Mongo). For regex/contains searches **`re.escape`** the term and cap its length (ReDoS, expensive scans).
+- Index every filter/sort combination that is used (compound indexes; section 6). Check query plans (`EXPLAIN`, Mongo `explain()`) for new filters.
+- **Grouping** runs in the database (`GROUP BY`, Mongo `$group`, Redis counters), never by loading everything into Python; cap groups (`limit`), return `[{"key":..., "count":...}]`; time buckets (`day`, `week`, `month`) are computed in the product time zone.
+- Facets/counts for the UI come from the same filters (so the counts match the list), computed once per request or cached for seconds.
+- Document the params in the README API table and in the OpenAPI schema; keep the same names across endpoints.
+
+```python
+SORTABLE = {"created_at": Job.created_at, "name": Job.name}      # public name -> column
+def apply_sort(query, sort: str | None):
+    for part in (sort or "-created_at").split(","):
+        desc, name = part.startswith("-"), part.lstrip("-")
+        if name not in SORTABLE:
+            raise InvalidRequestError(f"cannot sort by {name}; allowed: {', '.join(SORTABLE)}")   # 422 (section 27)
+        col = SORTABLE[name]
+        query = query.order_by(col.desc() if desc else col.asc())
+    return query.order_by(Job.id.desc())                           # tie-breaker keeps pages stable
+```
+
+## 49. Search
+
+- **Pick the lightest engine that works**: simple substring/prefix on a small, indexed set -> database `ILIKE`/regex with `re.escape` and a length cap; real text search -> Postgres `tsvector`/GIN, Mongo text index, SQLite FTS5; semantic search -> Qdrant (`QdrantUtil`, section 40); search as a product feature at scale -> Meilisearch or OpenSearch as a separate service in compose. Redis `SCAN` is for admin/maintenance only, never for request-path search.
+- Debounce in the UI, minimum 2 characters, limit results (page size cap), highlight matches client-side; search history stays in the browser; the term goes in the URL (`?q=`).
+- Suggest endpoints (`/api/search/suggest`) are cheap, cached for a short time and rate limited.
+- Normalise: lower-case, trim, strip control characters; support the product's languages (Unicode).
+- Never return records the caller may not see: apply the owner/tenant filter **before** searching.
+- Rank: exact > prefix > contains, then recency; keep the ranking rule in one function.
+
+## 50. Caching
+
+- **Cache at the right layer, from the outside in:** browser/CDN (HTTP headers) -> reverse proxy (Caddy, static files) -> application cache (Redis) -> in-process (`lru_cache`, `cachetools`) -> database indexes.
+- **HTTP caching:** versioned static files (`?v=hash` or new filenames) with long `Cache-Control`; HTML shells and API answers `no-cache`/`no-store` as appropriate; **ETag/`If-None-Match` -> 304** for stable JSON that is expensive to build; personal data is `Cache-Control: no-store`/`private`, never shared-cacheable. Vary on `Cookie`/`Authorization` when responses differ.
+- **Application cache:** use `RedisCache` from the playground (TTL, namespaces, `get_or_set` cache-aside, atomic claim, circuit breaker, metrics, `invalidate_namespace`) or the framework's cache backend on Redis. Key = `PREFIX:META:<sha1(parameters)>`; **include the scope** (user/owner/cookie scope) in the key so one person's data is never served to another.
+- TTL every entry (minutes for previews/search, hours for rarely changing data); short negative caching (about 1 day for misses like "no lyrics", seconds for errors).
+- **Invalidate on write**: delete the key or namespace in the same service method that changes the data; clear related caches when credentials/settings change.
+- **Stampede protection**: on a miss take an atomic claim (`SET NX` with TTL) so only one worker rebuilds; others wait briefly or serve stale.
+- In-process caches are fine for **pure, config-like data** (`lru_cache` on settings/clients, a 10-minute weather cache); never for correctness-critical or per-user state on multi-process/serverless deployments.
+- Make caching switchable (`*_CACHE_MINUTES=0` turns it off) and testable (fake Redis); log hits/misses at DEBUG, expose metrics.
+- Do not cache errors for long, partial results, or anything containing secrets.
+
+## 51. Rate limiting and abuse control
+
+- Policy and storage are in section 7 (shared store, per IP and per account/user, fixed window, fail-open on store errors, trusted-proxy client IP). **Use the project's `rate()` dependency / limiter module**; if none exists, add one (shared store) or use `slowapi` / `fastapi-limiter` (FastAPI) or `Flask-Limiter` with Redis/Mongo storage. In-memory limiters are only acceptable for a single-process dev tool.
+- Return **429** with `Retry-After` (seconds) and a short message; also send `X-RateLimit-Limit`/`-Remaining` when cheap.
+- Budgets by endpoint class: auth and code endpoints strict (section 7), writes moderate, reads generous (UI polling must never lock a user out), expensive proxies tight, health checks exempt.
+- Quotas (per user/day/month, and a system-wide cap) are a different tool: count **after success**, enforce in a service gate (WMS `QuotaService`), return a recorded `quota_blocked` state rather than retrying.
+- Pair with request size limits, timeouts, per-user concurrent job limits and disk/free-space guards.
+
+## 52. Static assets and rendering
+
+- **Development:** the app serves `static/` itself (FastAPI `StaticFiles` mounted at `/static`, Flask `static_folder`, Django `runserver`). Use the `RevalidatingStaticFiles` subclass (sets `Cache-Control: no-cache` so ETag revalidation gives cheap 304s and edits show immediately).
+- **Production:** static files are served by the **reverse proxy** (Caddy `file_server` from a mounted folder, with compression) or a **CDN/bucket**; Django uses WhiteNoise or `collectstatic` to the CDN. The app should not serve large static files itself.
+- **Versioning (no stale assets):** changed files get a new name or `?v=<hash>` (env version, else commit id, else content hash); never edit a deployed asset in place; upload assets before deploying templates that reference them (section 15).
+- Compression (gzip/brotli) at the proxy; correct MIME types; long `Cache-Control` only for versioned files; `nosniff`.
+- **Rendering pages:** server-rendered Jinja templates with inheritance (THEME.md section 2.3); one context processor injects `static_base_url`, `static_version`, `csp_nonce`; inline scripts use the CSP nonce; the HTML shell is `no-cache`.
+- **File downloads/streaming:** `FileResponse`/`send_file` with `Content-Disposition` via RFC 5987 (`attachment(filename)` helper), `Range` support for media, `Content-Length`; paths only through `safe_path` (rejects `..` escapes and, in server mode, dot segments); stream large files and ZIPs instead of loading them in memory; temp files in a private per-job directory, cleaned up by a sweep.
+- **Uploads:** size limit, extension and MIME allow-list, random server-side names, store outside the web root, scan type by content not name; never execute or render uploaded HTML.
+- Images/media: serve derived sizes or thumbnails cached on disk (covers are extracted once, cached by path+mtime+size), never process images per request without a cache.
+
+## 53. Logging (summary)
+
+Fully specified in section 42: one logger module, JSON in production, redaction, `trace_id`, rotating role files, no secrets, `attach_server_logs()`, quiet health access lines. Every feature above logs its decisions at the right level (rate-limit hits at WARNING with the bucket name, cache hits/misses at DEBUG, slow queries at WARNING with duration, pagination/filter parse failures at INFO).
+
+## 54. Other defaults worth deciding once
+
+- **API docs:** OpenAPI is generated (FastAPI `/docs`); keep it accurate with response models and descriptions; Flask: document in the README API table.
+- **Versioning:** URL prefix `/api` today; add `/api/v2` only when a breaking change is unavoidable; additive changes are not breaking.
+- **IDs:** uuid7 (time-ordered) for new records; never expose sequential ids when enumeration matters.
+- **Time:** store UTC, show in the product time zone; ISO 8601 in APIs.
+- **Money/numbers:** integers or `Decimal`, never floats for money.
+- **Idempotency:** unsafe POSTs that can be retried accept an `Idempotency-Key` (store the key with the result for a day).
+- **Bulk operations:** one endpoint taking a list of ids, validated, scoped to the caller's own records, with a cap.
+- **Soft vs hard delete:** soft-disable (`is_active`) for accounts, hard delete with cascade for user data on request; log the action.
+- **Config toggles:** feature flags and limits live in settings (and, for runtime-adjustable ones, in Redis behind an admin whitelist).
+- **Health and readiness:** `/api/health` (or `/ping`) public minimal, details for admins (section 12).
+- **Errors to users:** friendly, short, actionable; the cause goes to the log.
+
+## 55. Feature checklist (use when adding any list/search/admin endpoint)
+
+- [ ] Paginated with caps and a stable order (47)?
+- [ ] Filters, `q`, `sort`, grouping whitelisted and parsed by a validated query model (48)?
+- [ ] Query built in the service layer, bound parameters, indexes for the filters (6, 48)?
+- [ ] Owner/tenant scope applied before filtering/searching (5, 26, 49)?
+- [ ] Rate limit and, if expensive, a cache with scoped keys and a TTL (50, 51)?
+- [ ] Response envelope and error shape consistent; documented in the README/OpenAPI (47, 54)?
+- [ ] Static/download paths safe, versioned, correctly cached (52)?
+- [ ] Logs useful and free of secrets (53)?
+- [ ] Tests: pagination edges, bad/unknown params, injection attempts, scope leaks, cache hit/miss and invalidation, 429 behaviour.
 
 ---
 
