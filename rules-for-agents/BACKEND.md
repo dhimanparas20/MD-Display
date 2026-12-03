@@ -5,6 +5,7 @@ General backend rulebook for **every codebase I build or review**, for any produ
 1. **Building a new backend**: follow sections 1 to 17 from the first commit so the known problems below never appear.
 2. **Auditing an existing codebase**: walk the checklist in section 18, rank findings by severity, fix them, and test each fix (section 16).
 3. **Structuring any backend the way I do**: Part II (sections 20 to 39) describes my house architecture and design patterns (layers, config, clients, services, errors, tasks, API, Redis state, Docker, tests, docs), extracted from my FastAPI + Huey + Redis projects. When an AI builds or extends a backend for me it must follow Part II as well as Part I.
+4. **Reusing my own code and infrastructure**: Part III (sections 40 to 45) points to my reusable module library (`python-playground`), my hardened compose templates (`Compose-Files`), and the rules for logging, debugging and production. **Always check them before writing new code.**
 
 It was distilled from real audits and fixes of a Flask + MongoDB + MQTT scheduler (long-running process) and a Flask + MongoDB + EMQX web panel (Vercel serverless). Examples use Python/Flask/Mongo, but every rule is stack-independent; section 17 adds Flask, FastAPI and Django notes. The sibling file `THEME.md` covers front-end design.
 
@@ -19,6 +20,7 @@ Never audit or change a backend blindly.
 3. **Find the process model.** Long-running single process, multi-worker server, or serverless? Many rules (rate limits, revocation, locks, caches, scheduler) depend on it (section 9).
 4. Run it locally against throwaway infrastructure (section 16) and look at real requests and responses before changing anything.
 5. Project rules about behaviour, security and deployment win over defaults here; ask when something is unclear instead of guessing. Update the project's `AGENTS.md` / `README.md` in the same commit as the fix.
+6. Before writing a helper, client, wrapper or compose file, `git pull` and check `python-playground` and `Compose-Files` (section 40); prefer the newest copy among them and my latest projects (`mst-ytdl`, `wms`). `MCP-HUB` is older: where it differs from `mst-ytdl`/`wms`, follow the newer ones.
 
 ---
 
@@ -643,6 +645,135 @@ Bootstrap checklist for a new project:
 18. When a third-party tool needs a runtime the base image lacks or ships unsupported (Node for yt-dlp), install the supported one in the Dockerfile and make health report it.
 19. Mirror-image pairs (`RedisStringUtil` / `RedisHashUtil`) are siblings: static helpers on one do not exist on the other; check before calling.
 20. Hidden/background browser tabs pause animations and `requestAnimationFrame`: test UI timing in a visible tab.
+
+---
+
+# Part III. My reusable library, infrastructure templates, logging, debugging and production
+
+## 40. Do not reinvent: where my reusable code lives (check here first, always)
+
+Before writing any helper, client, wrapper, compose file or infra config, **look in these places in this order, and reuse instead of rewriting**:
+
+1. **The project itself** (`modules/`, `services/`, `configs/`): it may already have it (section 0).
+2. **My newest projects** (`mst-ytdl`, `wms`): they hold the most recent evolutions of shared modules. Check `git log -1` of the file; the newest copy wins.
+3. **`python-playground`**, https://github.com/dhimanparas20/python-playground (local: `D:\0Coding\python-playground`): my master library of production-quality modules, each with its own README. **`git pull` it first**, then copy the module and its README into the project's `modules/`.
+4. **`Compose-Files`**, https://github.com/dhimanparas20/Compose-Files: hardened Docker Compose files for infrastructure (Redis, Mongo, Qdrant, MQTT explorer, ...). Clone or pull it, copy the compose file you need, replace the placeholder secrets.
+5. Only then a well-known PyPI/npm package; write new code last. New code that is generally useful goes back into `python-playground` (see 40.3).
+
+### 40.1 How to reuse a module
+- Copy the module (folder or file) and its README into the project's `modules/`; keep the public API unchanged so the README stays true. Imports follow the house layout (`from modules.logger import get_logger`).
+- Modules are **generic and import nothing project-specific** (section 21). Wire them in `configs/clients.py` as lazy `lru_cache` getters (section 23), never as ad-hoc global instances; read their env vars through `configs/config.py` settings classes when the project uses pydantic-settings.
+- Put the origin in the module docstring ("copied from python-playground `<path>`, commit/date") so the next agent knows where updates come from.
+- Add the dependencies the module needs to `pyproject.toml` (`uv add ...`), and its env vars to `.env.sample`, the README table and AGENTS.md.
+- Mind the copies: `modules/Redis/redis_core_util.py` in the playground is the same file as `modules/redis_util.py` in `wms`; `mst-ytdl` has a slim 67-line `redis_util.py` (JSON (de)serialisation only) and the newest `logger.py` (role-based log files). Prefer the newest, and read the module README, not just the code.
+
+### 40.2 The module catalogue (python-playground)
+
+| Module (path in the playground) | Use it for | Main API / notes |
+|---|---|---|
+| `modules/logger/logger.py` (+ README) | **All logging in every project** | `get_logger(__name__, show_time=, json_output=, log_file=, max_bytes=, backup_count=, trace_id=, context=, redact_sensitive=)`; extra `SUCCESS` level (25); JSON lines or colourised text (`LOG_FORMAT`, `LOG_LEVEL`); rotating file handler (`"10MB"`, 5 backups); automatic redaction of passwords/tokens/Bearer/card numbers; `trace_id` correlation; static `context` tags; worker id (`UVICORN_WORKER` or PID); idempotent. The newest variant (mst-ytdl) adds role log files (`<role>.log`, `<role>.errors.log`, `access.log`), `attach_server_logs()` and a quiet health-access filter |
+| `modules/Redis/redis_core_util.py` | Redis records and keys | `RedisHashUtil` (hash records, CRUD, bulk ops, TTL, secondary indexes, SCAN search, distributed locks, JSON/CSV import/export, async, secure hashing statics: bcrypt/HMAC/sha256, `generate_uuid7`, secure random tokens, `generate_random_number`) and `RedisStringUtil` (string KV, `with_ttl`, memoize decorator, pattern delete); `validate_redis_connection(url)` for startup checks |
+| `modules/Redis/redis_cache.py` | Caching layer | `RedisCache`: L1 in-process cache, **circuit breaker**, cache-aside `get_or_set`, atomic claims (`set_if_not_exists`), bulk ops, namespaces, `invalidate*`, metrics. Use it instead of hand-rolled caches |
+| `modules/MongoDB/mongo_util.py` | MongoDB access | `MongoUtil` with the same method names as `RedisHashUtil` (create/read/update/delete, bulk, TTL, indexes, search, increment, get_or_create, JSON/CSV import/export, dedup, secure hashing, db/collection admin) |
+| `modules/s3/s3_util.py` | Object storage | `S3Util`: upload/download/delete(+batch)/list/exists/metadata/get text/json/url; compatibility wrappers (`upload_to_s3`, `delete_from_s3`, ...) |
+| `modules/qdrant/qdrant_util.py` | Vector search | `QdrantUtil` (collections, upsert/store/add_texts, search, scroll, filters, bulk ops, ingest), `DocumentUtil` (load/split/embed PDF, MD, HTML, CSV, TXT, URLs), `get_embeddings(provider)` |
+| `modules/llm_utils/llm_utils.py` | Any LLM call or agent | `PROVIDERS` registry (openai, anthropic, google, groq, openrouter, vercel AI gateway, opencode, opencode-go, custom), `create_llm(...)`, `get_agent(...)`, `collect_tools(files=, mcp=)`, `run_invoke`, `run_stream`, `estimate_cost`, `extract_usage`; env fallbacks, blank values never wipe a real key |
+| `modules/emqx/EMXQ_MQTT.py` | EMQX broker REST API | `EMQXClient`: status/nodes, users, clients (ban), subscriptions, topics, publish, API keys, listeners, rules, bridges, alerts, authenticators. **A hardened, serverless-safe subset exists in `Room_Automation_SERVERLESS_WEB/modules/EMXQ_MQTT.py` (URL-encoded ids, per-call retries, short timeouts, 404-on-delete = ok): prefer its request/retry logic and back-port it to the playground** |
+| `modules/rabbitmq/RabbitMQQueue_play.py` | RabbitMQ | `RabbitMQQueue`: produce/produce_batch/consume/get/purge/bind, auto-reconnect, context manager |
+| `modules/waha/wa_util.py` | WhatsApp via WAHA | `WhatsAppUtil` (sessions, QR, send text/media, phone to chat-id normalisation, retries), `WAHAWebhook` (HMAC-SHA512 verify, events enum, config builder), pydantic models |
+| `modules/datetime_parser/datetime_parser.py` | Dates and time zones | `convert_datetime`, `resolve_timezone`, 100+ timezone aliases (IST default), `timestamp_to_string`, `string_to_timestamp`, `format_iso`; plus the small IST helpers in `modules/generics.py` of wms |
+| `modules/function_timer/function_timer_decorator.py` | Profiling | `@timeit`, `@timeit_stats(threshold=, unit=)` |
+| `modules/requests/req_maker2.py` | Outbound HTTP | `request_sync` / `request_async`: shared pooled `httpx` client, `tenacity` retries (3 attempts, exponential backoff) on 5xx and timeouts only, never on 4xx, timeouts, `raise_for_status`, structured logs |
+| `encrypt_and_decrypt_data.py` | Passwords and encryption | `hash_password`/`validate_password` (bcrypt), Fernet symmetric encryption |
+| `ssh_key_gen.py` | Ops | Ed25519 key pairs, append to `authorized_keys` |
+| `faker_fake_data.py` | Test data | `make_fake_people(n)` DataFrame, CSV/JSON export |
+| `multiprocessing_and_multiprocessing/` | Concurrency guide | threading vs multiprocessing vs asyncio, CPU-bound and I/O-bound benchmarks, parallel downloads |
+| IPython startup (`wms/modules/ipython_startup.py`) | Debug shell | redis client `r`, autoreload, `cls` injected into an IPython profile mounted into the container |
+
+Playground setup for experiments: `uv sync`, then `uv run ipython` and import any module (`from modules.logger import get_logger`).
+
+### 40.3 Keeping the library current
+- If I improve or fix a generic module inside a project (for example the hardened EMQX client, the role-based logger), **tell me and offer to back-port it** to `python-playground` (README updated, API kept compatible, commit message in plain words). Do not let copies drift silently.
+- When a project's module is older than the playground's, update it from the playground (after reading the diff).
+- New generic helper written for a project that others could reuse: put it in `modules/` first, then propose adding it to the playground with a README (the playground's pattern: one folder per module, `__init__.py`, `<NAME>_README.md`, usage examples, production notes, env var table).
+
+## 41. Infrastructure templates (Compose-Files)
+
+Repo `Compose-Files` (https://github.com/dhimanparas20/Compose-Files): ready, hardened compose files. Pull it and copy; **replace every placeholder secret** (the files carry dummy values such as `your_super_strong_production_password_here`; real secrets live in `.env`/secrets and never in git or docs).
+
+| File | Gives you | Notes baked in |
+|---|---|---|
+| `redis-compose.yml` | Redis 7.4 + RedisInsight | `requirepass`, AOF `everysec`, `no-appendfsync-on-rewrite`, AOF rewrite 100%/64mb, `maxmemory 2gb` + `volatile-lru`, RDB `save` points, `sysctls net.core.somaxconn=511`, RedisInsight bound to `127.0.0.1` with an encryption key and its own volume |
+| `redis-stack-compose.yml` | Redis Stack (JSON, Search) + UI | `REDIS_ARGS` with password + AOF, port 8001 UI (bind to localhost on public servers), connection string in a comment |
+| `redis-qdrant-compose.yml` | Redis Stack + Qdrant together | loaded modules (`redisearch`, `rejson`), `maxmemory` with `noeviction`, `stop-writes-on-bgsave-error`, CPU/memory limits and reservations (memory limit = maxmemory + buffer for background saves), healthcheck that authenticates, `no-new-privileges`, Qdrant API key |
+| `qdrant-compose.yml` | Qdrant (pinned version) | API key, static content off, `on_disk_payload`, snapshots path, `nofile` and `memlock` ulimits, log level |
+| `mongo-compose.yml` | MongoDB 7 (pinned jammy tag) | `--auth`, root user, `127.0.0.1` binding, `wiredTigerCacheSizeGB`, memory limit/reservation, data + config volumes, connection string (with `authSource=admin`) in a comment |
+| `mqtt-explorer-compose.yml` | MQTT Explorer UI | bound to localhost (access via SSH tunnel/reverse proxy), `TZ=Asia/Kolkata`, volume so saved brokers survive restarts |
+| playground `composefiles/waha-compose.yml` | WAHA (WhatsApp HTTP API) | `json-file` log driver (100m x 10), sessions and media bind mounts, `env_file` with the API key and dashboard credentials; sessions are sensitive and gitignored |
+
+### 41.1 Rules that every compose file I write follows (extracted from these templates)
+- **Pin image versions** (`redis:7.4-alpine`, `mongo:7.0-jammy`, `qdrant/qdrant:v1.x`); avoid `latest` in production.
+- **Bind admin UIs and databases to `127.0.0.1`** unless they must be public; reach them via SSH tunnel or the reverse proxy (Caddy). Never expose an unauthenticated UI.
+- **Authentication always on**: `requirepass`, `--auth`, API keys, UI encryption keys; secrets come from `.env`/`env_file`, never hard-coded.
+- **Named volumes for every stateful service**, including the admin UIs (so saved connection profiles survive).
+- **Persistence and memory limits set deliberately**: Redis AOF + RDB, `maxmemory` + an eviction policy that fits the use (`volatile-lru` for caches, `noeviction` for queues/state), container memory limit above `maxmemory`; Mongo cache size; resource `limits` and `reservations`.
+- `restart: always` or `unless-stopped`, healthchecks that authenticate, `depends_on` with `condition: service_healthy`.
+- `ulimits.nofile` raised for socket-heavy services; `sysctls` for Redis backlog; `security_opt: no-new-privileges`; `TZ` where timestamps matter.
+- Log rotation at the container level (`logging: driver: json-file, options: {max-size: 100m, max-file: 10}`) in addition to the app's own rotating files.
+- Comment the connection string format at the top of the file; document ports and what to change before production.
+- Application compose files: section 32 (one image, `app` + `huey` + redis, read-only source mounts in dev, env overrides for container hosts, shared `x-common` anchor).
+
+### 41.2 Reverse proxy and domains
+Public traffic goes through **Caddy** (repo `CI-CD-template`): one site block per domain (`{$DOMAIN_VAR} { import common; ... }`), a shared `common` snippet, static sites served from a mounted folder (`root * /srv/<site>`, `file_server`, optional cache), apps reverse-proxied by container name on a shared Docker network. TLS is automatic; backends never terminate TLS. Domain names come from env vars, never hard-coded.
+
+## 42. Logging rules (every project)
+
+- **Use the one logger module** (`modules/logger.py` from the playground, newest variant). `logger = get_logger(__name__)` at the top of every module; **no `print()`, no ad-hoc `logging.basicConfig`**.
+- Format: **JSON in production** (`LOG_FORMAT=json`), colourised text in development (`LOG_FORMAT=text`); level from `LOG_LEVEL` (`INFO` in production, `DEBUG` only while debugging).
+- Levels: `DEBUG` tracing and timing, `INFO` system events and requests worth knowing, `SUCCESS` completed operations (login, send, delivery), `WARNING` rejected input, failed logins, degraded dependencies, `ERROR` dependency or logic failure that was handled, `CRITICAL` the service cannot work.
+- Every record carries logger name, module/function/line, worker id and a **`trace_id`**; pass a request/job id as `trace_id` or `context` so a flow can be followed across the API and the worker. Static `context` (service, env, version) on long-lived loggers.
+- **Never log secrets**: redaction is on by default and is a safety net, not permission. Do not log OTPs, passwords, hashes, tokens, cookies, whole documents, or personal data beyond ids.
+- Files: one `LOG_DIR` (`logs/`) with `<role>.log`, `<role>.errors.log` (WARNING and above) and `access.log`; **rotating** (10 MB x 5 by default); rotation is per process so roles never share a file; never log to paths outside `LOG_DIR`; mount `./logs` in compose. Tests set `LOG_TO_FILE=false`.
+- Uvicorn/Huey reset their own handlers: call `attach_server_logs()` from the API `lifespan` and the Huey `on_startup` hook; filter successful health-check access lines (`quiet_health_access()`).
+- Task/progress logging is plain lines (no tqdm: no TTY in `docker logs`, parallel threads would interleave); each line carries a short id (`item_id[:6]`).
+- Log **why** and **what** (ids, counts, durations), not full payloads; errors include the exception type and message, and `exc_info` for unexpected ones.
+- Container logs: `docker compose logs -f <service>`; files in `./logs`; JSON lines are grep/`jq`-friendly.
+
+## 43. Debugging playbook
+
+1. **Reproduce first**, on throwaway infrastructure (section 16), never on production devices or data.
+2. **Read the logs of the right process** (api, worker, redis): `docker compose logs -f app`, `docker compose logs -f huey`, `logs/<role>.errors.log`. Raise `LOG_LEVEL=DEBUG` temporarily; follow one `trace_id`.
+3. **Check health**: `/api/health` (or `/ping`) reports Redis, worker heartbeat, tool availability (ffmpeg, JS runtime), disk; `docker compose ps` for container state; `redis-cli ping` (with the password) from inside the container.
+4. **Inspect state**: Redis keys by prefix (`SCAN P:*` offline, never in request paths), the task tracker record for a job id, the DB document (never print secrets), queue length (`huey.pending_count()`), scheduled items.
+5. **Get a shell in the real environment**: `docker exec <container> bash`, then `ipython` (not `python`) with the mounted profile (redis client `r`, autoreload). Locally: `uv run ipython` and import the module under test.
+6. **Isolate with the layers**: call the service directly (no HTTP), then the task with `.s(...).execute()` (never call a task function directly: it enqueues to the real queue), then the route with the test client and fakes.
+7. **Time it**: `@timeit` / `@timeit_stats` from the playground; add counters (`P:STAT:*`) for production questions.
+8. **Fix the root cause, not the symptom**; add the test that failed first; add a **Learned pitfall** entry (with the cause) to AGENTS.md; update README/`.env.sample` (section 34).
+9. Typical culprits, in order: wrong env/host inside the container (`localhost` vs service name), config not loaded (relative `.env`), shadowed env var (`USER`), stale container code (restart `app huey`), Redis/Mongo down or auth failing, closed client reused, stale cache (clear and retry), clock/timezone, CDN/static cache, a removed function name that only fails when called.
+10. Debug UI the same way: console errors, network tab, grep for removed helper names, test in a visible tab (hidden tabs pause animations and `requestAnimationFrame`).
+
+## 44. Production environment rules
+
+- **Config**: environment variables only (section 3); `FLASK_ENV`/`APP_ENV=prod`, `DEBUG` off, a strong `SECRET_KEY` (the app refuses to start without it in production), separate secrets per purpose, `.env.sample` complete. No `.env` in git (and rotate if it ever was).
+- **Servers**: never the framework dev server. FastAPI: `uvicorn`/gunicorn with uvicorn workers; Flask: gunicorn (`-w 1 --threads N` when the process runs a scheduler); Huey consumer with `-k thread -w N`. One image, different commands.
+- **Containers**: pinned images, healthchecks, restart policy, resource limits, `ulimits`, read-only source mounts only in dev (production bakes the code into the image), logs rotated, volumes for state, non-public ports bound to localhost, Caddy in front for TLS.
+- **Data safety**: persistent volumes for Redis (AOF + RDB), Mongo and uploads; backups scheduled and restore-tested; secrets and sessions (`waha/sessions`, cookies) excluded from images (`.dockerignore`) and git; Redis/Mongo/Qdrant always authenticated and not exposed publicly (a public Redis endpoint is a critical risk before real traffic).
+- **Observability**: JSON logs with rotation, `/api/health`, worker heartbeat, request/visitor counters, admin log tail, uptime monitor on `/ping` (public output minimal, details for admins).
+- **Release routine**: run tests and lint, update docs in the same change, build, `docker compose up -d` (restart `app huey` for code-only changes with mounted source; `--build` only for dependency changes), check health and logs, smoke-test the changed flow, note anything the user must do (upload static files, set env vars, run a migration).
+- **Static assets** behind a CDN follow section 15 (new filenames, upload first).
+- **Security baseline** from Part I (sections 4 to 8, 18) applies unchanged in production; run the audit checklist before launch.
+- **Capacity**: set worker/thread counts deliberately (`TASK_WORKERS`), cap per-user and system-wide usage (quota gates), bound queues and retries, and put hard ceilings on runtime-adjustable settings.
+
+## 45. Pre-flight for any backend task (what an AI should do, in order)
+
+1. Read the project's `AGENTS.md`, `README.md`, `.env.sample` (section 0); read `THEME.md` if there is a UI.
+2. `git pull` `python-playground` and `Compose-Files` when the task needs a module or compose file; pick the newest copy (section 40).
+3. Place new code in the right layer (sections 21 to 29); reuse existing modules; use the logger, settings, clients and error model already in the project.
+4. Apply Part I (security, validation, rate limits, timeouts, process model) to what you write.
+5. Containerise and configure for production (sections 32, 41, 44): pinned images, healthchecks, env, volumes, logs.
+6. Test with fakes and throwaway infrastructure, add tests, run lint, look at real behaviour (section 16, 33, 43).
+7. Update AGENTS.md, README, `.env.sample` and the Learned pitfalls in the same change; offer to back-port reusable modules to `python-playground`.
+8. Report what changed, what was tested (with counts), what the user must do next.
 
 ---
 
