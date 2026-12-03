@@ -9,6 +9,23 @@ General design system and front-end rulebook for **every website or software UI 
 
 ---
 
+## 0. Read the project first (mandatory, before any UI change)
+
+Do not apply this file blindly. Before touching any UI, the agent must understand the project completely, then apply these rules **to that project's reality**.
+
+1. **Read `AGENTS.md` and `README.md` in full** (and any `CLAUDE.md`, `docs/`, `CONTRIBUTING`, `.env.sample`, API docs). If a file is missing, say so and learn the same things from the code.
+2. **Learn what the project is**: purpose, users, main features, who uses which screen, on which devices.
+3. **Learn the codebase**: folder structure, entry point, how routes/pages are registered, template and static folders, how JS files are loaded and in what order, shared state and globals, database and models, auth and sessions, background jobs.
+4. **Learn the APIs and data flow**: every endpoint the pages call (method, payload, response, auth, rate limits), what is server-rendered and what is fetched, what the JS expects back. A UI change must not break a payload, an element id, a class name or a response shape that code depends on.
+5. **Learn the project's own rules**: its "do not" lists, anti-patterns, deploy and caching rules (CDN, static versioning), CSP, testing checklist, naming conventions, legacy files marked "not loaded". Project rules about behaviour, security and deployment win over this file; this file governs look, UI patterns and front-end technique.
+6. **Read the actual UI code** you will change: the templates, CSS, JS and any element ids or selectors the JS uses. Open the running site (or run it locally) and look at it at the sizes in section 9 before designing anything.
+7. **Write down the plan** (what changes, what must not change, how it will be tested), then implement. Apply only the rules that fit: keep the project's stack where it already works (section 2), keep its URLs and ids unless they are part of the task, and migrate toward these rules step by step instead of rewriting everything.
+8. **Test like the project does**: run it, click through every changed screen, check the console, check every API call still works, and update the project's `AGENTS.md` / `README.md` with the new UI patterns in the same commit.
+
+If something in the project is unclear or contradicts this file, stop and ask instead of guessing.
+
+---
+
 ## 1. Principles
 
 1. **Dark first, light supported.** Deep blue-black backgrounds, translucent "glass" surfaces, one accent colour. Add a light theme when the product is data-heavy.
@@ -499,6 +516,7 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; font-family: var(--font
 
 ## 17. Checklist before shipping any page
 
+- [ ] I read the project's `AGENTS.md` and `README.md` and the code I changed (section 0) before designing, and nothing the code depends on (ids, classes, endpoints, payloads) broke.
 - [ ] More than one HTML file means Jinja2 template inheritance: one `base.html`, pages only fill blocks, repeated pieces are includes or macros, shared values come from a context processor.
 - [ ] Colours come from the section 4 tokens (no stray hex values or hard-coded accent rgba), also when Bootstrap/Tailwind is used.
 - [ ] Inter loaded (with preconnect); monospace only for codes and code blocks.
@@ -515,6 +533,7 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; font-family: var(--font
 
 ## 18. Anti-patterns
 
+- Restyling or restructuring a project without first reading its `AGENTS.md`, `README.md`, routes, APIs and the UI code that will change (section 0).
 - Using React (or a React framework) when it was not requested.
 - Copy-pasting the `<head>`, nav or footer into several HTML files instead of using `{% extends %}` / `{% include %}` / macros.
 - Putting business logic or database access inside templates.
