@@ -9,6 +9,8 @@ Products this was extracted from (read them for working examples):
 | Web control panel (dashboard, login, register, admin) | `automation/Room_Automation_SERVERLESS_WEB` | https://mstroom.vercel.app | Glass UI over a wallpaper, phone-landscape "kiosk" layout, user-selectable colours |
 | Scheduler (schedules + quick timers) | `automation/Room_Automation_SCHEDULER` | https://scheduler.msttech.in/scheduler | Dark and light themes, data tables that turn into cards, bottom nav on phones |
 | Landing page | `CI-CD-template/sites/mstautomation` | https://msttech.in | Static site served by Caddy, marketing layout |
+| MST Bin (pastebin) | `D:\0Coding\MST-Bin_pastebin` (github.com/dhimanparas20/MST-Bin_pastebin) | https://mstbin.vercel.app | **Legacy theme family** (neutral black + blue, Courier New, aurora, Bootstrap + Font Awesome): see section 19 |
+| MST URL (short links) | repo not found locally | https://msturl.vercel.app | Linked from the landing page; theme not inspected: see section 19 |
 | Emails | `Room_Automation_SERVERLESS_WEB/modules/email_content.py` | n/a | Table-based dark emails |
 | Standalone pages | `Room_Automation_SERVERLESS_WEB/templates/_standalone.html` | admin sign-in, email confirm | Inline CSS only |
 
@@ -447,5 +449,38 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; font-family: var(--font
 | Landing page | `CI-CD-template/sites/mstautomation/` |
 | Email templates | `.../modules/email_content.py` |
 | Rules and deploy notes per project | each project's `AGENTS.md` and `README.md` |
+
+## 19. MST site registry and theme families
+
+Every site below belongs to MST. When you are asked to build, restyle or link to "an MST site", this is the list. **New work always follows sections 1 to 18** (the MST Design System). Older sites that differ are listed with their real values so you can match them when making a small fix inside them, or migrate them when asked.
+
+| Site | URL | Repo | Theme family |
+|---|---|---|---|
+| Landing | https://msttech.in | `CI-CD-template/sites/mstautomation` | MST Design System (marketing variant, 3.3) |
+| Room dashboard + admin | https://mstroom.vercel.app | `Room_Automation_SERVERLESS_WEB` | MST Design System (glass UI, 3.1) |
+| Scheduler | https://scheduler.msttech.in/scheduler | `Room_Automation_SCHEDULER` | MST Design System (data UI, 3.2) |
+| MST Bin (pastebin) | https://mstbin.vercel.app | `MST-Bin_pastebin` | Legacy family, see 19.1 |
+| MST URL (short links) | https://msturl.vercel.app | not found locally | Unknown: inspect the live site and its repo before touching it, then add its tokens here |
+| Telegram bot | n/a (no UI) | `Room_Automation_TELEGRAM_BOT` | none |
+
+Cross-links that must exist: the landing page links to the dashboard, scheduler, MST Bin and MST URL. The dashboard app bar links to the scheduler. If you add a new MST site, add it to this table, add a card for it on the landing page, and give it the shared MST footer/brand (logo + "MST Automations").
+
+### 19.1 MST Bin (legacy family), real values from `MST-Bin_pastebin/public/css/styles.css`
+
+Read the project's `AGENTS.md` first; it documents the editor, admin and deploy details.
+
+- Tokens: `--bg-base #0a0b0e`, `--accent-950 #12151b`, `--accent-900 #1a1e27`, `--accent-800 #1e3a8a`, `--accent-600 #3b82f6`, `--accent-400 #93c5fd`, `--accent2-600 #2563eb`, `--accent2-400 #60a5fa`, `--accent3-600 #1d4ed8`, `--text-soft #d4d8e0`, `--board-tint rgba(8,10,14,.58)`, `--gutter-tint rgba(16,19,26,.55)`, `--gradient-speed 18s`.
+- Bars (navbar, sidebar, footer) share one gradient, `--bar-gradient: linear-gradient(115deg, rgba(15,17,22,.94), rgba(22,26,34,.92) 30%, rgba(30,41,59,.90) 50%, rgba(20,24,32,.92) 70%, rgba(15,17,22,.94))`, shifted slowly (`barGradientShift`), with an animated accent line `linear-gradient(90deg, transparent, #3b82f6, #60a5fa, #1d4ed8, transparent)`.
+- Background: neutral black gradient (`160deg, #0a0b0e, #11141a 55%, #0a0b0e`) plus fixed "aurora" glows (three blurred radial blobs of rgba(59,130,246,.16), rgba(96,165,250,.10) that drift with transform-only animations). The code board is translucent over it.
+- Typography: **Courier New, monospace** (the code-tool look). Editor = CodeMirror 5 (monokai); viewer = highlight.js 11 (monokai, transparent background over `--board-tint`).
+- Stack: Flask + Jinja, Bootstrap 5.3 and Font Awesome 6.5 on the admin pages, Chart.js on the admin dashboard, CDN scripts in templates. Breakpoints 400, 640, 768, 899/900. `prefers-reduced-motion` is handled.
+- Admin: dark neutral-black + blue accent; stat cards with gradient icon badges.
+- Note: the project README still says "violet"; the CSS and AGENTS.md are the truth (blue accent). The accent is blue, not the indigo of the MST Design System.
+- Differences from the MST Design System: blue (`#3b82f6`) instead of indigo (`#8b8bff`/`#6366f1`), Courier New instead of Inter, Font Awesome and Bootstrap instead of the inline Phosphor sprite, aurora background instead of wallpaper + scrim. Keep these inside MST Bin until the owner asks for a migration.
+- If asked to migrate MST Bin to the MST Design System: swap the tokens for section 3.1, change the UI font to Inter (keep monospace only inside the editor and code blocks), replace Font Awesome with the Phosphor sprite, replace Bootstrap components with the section 7 components, keep CodeMirror/highlight.js with the monokai code theme, then update this section.
+
+### 19.2 Linking rules between sites
+- Use absolute URLs; production domains only (`https://mstroom.vercel.app`, `https://scheduler.msttech.in/scheduler`, `https://mstbin.vercel.app`, `https://msturl.vercel.app`, `https://msttech.in`). Never `mstservices.me`.
+- Open sibling MST sites in the same tab from an app bar; use `target="_blank" rel="noopener"` for external links and for "new paste" style actions.
 
 When you add or change a pattern, update this file in the same commit so it stays the single source of truth.
