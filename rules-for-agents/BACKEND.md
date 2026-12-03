@@ -4,6 +4,7 @@ General backend rulebook for **every codebase I build or review**, for any produ
 
 1. **Building a new backend**: follow sections 1 to 17 from the first commit so the known problems below never appear.
 2. **Auditing an existing codebase**: walk the checklist in section 18, rank findings by severity, fix them, and test each fix (section 16).
+3. **Structuring any backend the way I do**: Part II (sections 20 to 39) describes my house architecture and design patterns (layers, config, clients, services, errors, tasks, API, Redis state, Docker, tests, docs), extracted from my FastAPI + Huey + Redis projects. When an AI builds or extends a backend for me it must follow Part II as well as Part I.
 
 It was distilled from real audits and fixes of a Flask + MongoDB + MQTT scheduler (long-running process) and a Flask + MongoDB + EMQX web panel (Vercel serverless). Examples use Python/Flask/Mongo, but every rule is stack-independent; section 17 adds Flask, FastAPI and Django notes. The sibling file `THEME.md` covers front-end design.
 
@@ -374,6 +375,274 @@ Severity: **Critical** (account takeover, data exposure, remote abuse), **High**
 - Committing `.env`; leaving leaked secrets unrotated.
 - Editing a deployed static file in place; deploying templates before their assets exist.
 - Fixing one thing without a test that proves it and a full re-run to prove nothing else broke.
+
+---
+
+# Part II. House architecture and design patterns (how I structure a backend)
+
+Extracted from three repos built the same way: **WMS** (`wms`: WhatsApp messaging service, FastAPI + Huey + Redis + WAHA), **mst-ytdl** (YouTube/YouTube Music downloader, FastAPI + Huey + Redis + yt-dlp, with a "personal" and a "server" mode) and **MCP-HUB** (LLM agent platform: FastAPI + LangChain + MCP servers + Huey + ChromaDB). WMS and mst-ytdl are the reference implementation of the layout; MCP-HUB is an older, flatter variant. The Flask repos in Part I (scheduler, web panel) follow the same principles with a simpler layout.
+
+**When an AI builds or extends a backend for me, it must reproduce this structure and these habits, not invent a new one.** Section 0 still applies first: read the project's `AGENTS.md`/`README.md`, then extend what is there.
+
+## 20. Default stack
+
+- Python 3.14 (pinned in `.python-version` and `pyproject.toml`; check before bumping; older repos use 3.13), **uv** for environments and lockfile (`uv sync --frozen`), `pyproject.toml` only (no `requirements.txt`).
+- **FastAPI** for APIs (or Flask for small server-rendered apps, Django when I ask; section 17), **pydantic v2 + pydantic-settings** for models and config, **Huey (Redis-backed)** for background work, **Redis** (or Valkey) for ephemeral state, queues, counters, locks and runtime settings, **MongoDB** or SQLite/Postgres for durable data (Redis is not the system of record unless the data is genuinely ephemeral).
+- Docker Compose for everything; the same image runs `app` (uvicorn) and `huey` (consumer) with a different command.
+- Front end: Jinja2 templates or a plain `web/` folder served by the app (see THEME.md).
+- Logging with `colorlog`/JSON through one logger module; tests with pytest.
+
+## 21. Layered architecture (the core rule)
+
+Dependencies point **only downward**:
+
+```
+api/ (FastAPI)  ->  tasks/ (Huey)  ->  services/  ->  configs/  ->  modules/
+                        models/ (pure data, usable by every layer above it)
+```
+
+| Layer | Directory | Belongs here | Does NOT belong here |
+|---|---|---|---|
+| Settings | `configs/config.py` | one `BaseSettings` class per domain, an aggregate `Settings`, cached `get_settings()` | clients, I/O |
+| Clients | `configs/clients.py` | `get_*()` singletons (redis, HTTP/third-party clients, ffmpeg path) | business logic, raw env reads |
+| Re-exports | `configs/__init__.py` | the public surface (`from configs import get_settings, get_redis`) | new classes |
+| Generic helpers | `modules/` | project-agnostic helpers: logger, time helpers, URL/filename safety, redis (de)serialisation, third-party SDK wrappers | anything that needs settings, models or app rules |
+| Models | `models/` | pydantic requests/records/views, **enums**, pure derivations | redis, HTTP, settings, I/O |
+| Services | `services/` | all business logic, state machines, multi-store flows, module-level singletons | Huey decorators; importing `tasks` or `api` (cycles) |
+| Tasks | `tasks/` | **thin** Huey tasks, the Huey instance, dispatcher registration | domain logic: delegate to services |
+| API | `api/` | routers, request/response schemas, dependencies, error mapping, static/UI mounting | logic: call services |
+| UI | `web/` or `templates/` + `static/` | pages, CSS, JS | business rules |
+| Tests | `tests/` | pytest mirroring the layers | n/a |
+
+Rules that make it work:
+- **Configs never import models; models never import redis/HTTP/settings; services never import tasks or api; modules never import anything project-specific.** Enums live in `models/enums.py`, never in `configs/`.
+- **Re-export through `__init__.py`** (with `__all__`): call sites write `from models import TaskStatus`, `from services import otp_service`, never `from models.tasks import ...`.
+- **Dispatcher seam** when a service must enqueue work but may not import `tasks`: `services/dispatch.py` defines a `Dispatcher` protocol with `set_dispatcher/get_dispatcher`; `tasks/tasks.py` registers the real `HueyDispatcher` on import; tests register a `FakeDispatcher`; `api/main.py` imports `tasks` so registration always happens.
+- **Import-safe modules:** importing a module never opens a network connection (clients are lazy), so tools, tests and the Huey consumer can import everything safely.
+- Flat variant (MCP-HUB): `app.py` + `modules/` (agent, factories, embedder, tools) + `mcps/` (one FastMCP server per capability) + `tasks/`. Use the layered layout for new projects; keep the flat one only when extending MCP-HUB.
+
+### Placement checklists (what to do when adding...)
+- **A setting:** small class (or field) in `configs/config.py` with an `env_prefix` -> `.env.sample` -> AGENTS settings section -> README env table.
+- **A client:** `@lru_cache` getter in `configs/clients.py` + re-export in `configs/__init__.py`. Never construct clients inline in modules, tasks or routes.
+- **A service:** `services/<domain>.py`, a class with a module-level singleton (`otp_service = OTPService()`), re-export in `services/__init__.py`.
+- **A model:** `models/<domain>.py` with a module docstring, re-export in `models/__init__.py`.
+- **A task:** in `tasks/tasks.py`, thin, exported in `tasks/__init__.py` (the consumer imports `tasks.huey` through it).
+- **An endpoint:** router in `api/routers/<domain>.py`, schema in `api/schemas.py`, logic in a service, row in the README API table.
+- **A tool for an LLM agent (MCP-HUB):** function with `@tool("name")` in `modules/tools/<category>.py`, add to `get_vectorless_tools()`, update the system prompt that lists the tools, restart the app.
+
+## 22. Configuration pattern
+
+- Resolution order: real environment variables > `.env` > field defaults. The `.env` path is **absolute** (`ENV_FILE = BASE_DIR / ".env"`), never relative, so it works from Docker `WORKDIR`, uv scripts, workers and tests.
+- **One `BaseSettings` per domain with its own `env_prefix`** (`RedisSettings`, `FastAPISettings` -> `API_*`, `DownloadSettings` -> `DL_*`, `TaskSettings` -> `TASK_*`, `ServerSettings` -> `SERVER_*`, `OTPSettings` -> `OTP_*`, `WASettings` -> `WAHA_*`), aggregated in one `Settings` class with typed fields, read through a cached `get_settings()`. Never build `Settings()` ad hoc.
+- Name fields so `prefix + field` is unambiguous (`api_port` would become `API_API_PORT`; use `port`). Blank `KEY=` in `.env` counts as unset for optional fields.
+- **Never name a prefix-less field after a POSIX variable** (`user`, `path`, `home`, `shell`, `pwd`, `tmpdir`, `lang`, `term`): the real environment wins over defaults and the value silently differs between host and container.
+- Secrets (`*_PEPPER`, hashes, API keys) have no unsafe default in production: an empty value logs a loud warning and uses an insecure dev fallback only outside production.
+- Distinguish the URL your app uses to reach a service from the URL that service uses for itself (`WAHA_API_URL` vs `WAHA_BASE_URL`); do not "fix" one to equal the other.
+- **Runtime-adjustable settings** (parallel limit, speed cap, default folder, maintenance flag) live in Redis (`P:RUNTIME`, `P:CONFIG`), layered over `.env` defaults, clamped by hard ceilings, and applied to the cached `Settings` of every process by a small watcher (API lifespan and Huey `on_startup`). Only a whitelist of knobs (`section.field`) may be changed without a restart.
+- Tests change settings with `monkeypatch.setattr(get_settings().download, "downloads_dir", path)`.
+- Every new setting updates `.env.sample` (with a comment), the AGENTS settings section and the README env table in the same change.
+
+## 23. Client singletons
+
+- `get_*()` functions with `@functools.lru_cache`, **lazy** (a down Redis breaks the first call, not `import`), built from settings only.
+- One shared synchronous Redis client with `decode_responses=True` and `health_check_interval=30`. Huey workers are sync; FastAPI endpoints that touch Redis are plain `def` (run in the threadpool); only genuinely async code (SSE generators) is `async` and offloads blocking calls with `run_in_threadpool`.
+- Tests swap clients with an override hook (`set_redis_override(fakeredis...)` then `cache_clear()`).
+- Cache wrapper utils per (prefix, ttl) (`get_redis_str(prefix, default_ttl)`): each constructor pings, so reuse them.
+- Binary data (Huey's pickled results) needs a `decode_responses=False` client; do not mix.
+
+## 24. `modules/`: generic helpers only
+
+Reusable, project-agnostic building blocks that copy cleanly between projects:
+- **`logger.py`**: one `get_logger(__name__)`; colourised console or JSON (`LOG_FORMAT`), a `SUCCESS` level, **redaction filter** for secrets (not a licence to log them), `trace_id`, rotating files in one directory (`LOG_DIR`: `<role>.log`, `<role>.errors.log` for WARNING+, `access.log`) per process role (`LOG_ROLE`), `attach_server_logs()` called from the API lifespan and the Huey `on_startup` hook, quiet filter for successful health-check access lines.
+- `generics.py`: time helpers in the product timezone (IST), `now_iso()`, formatting. `redis_util.py`: string/hash/JSON toolkit (`RedisStringUtil`, `RedisHashUtil`: siblings, not parent/child; `set()` raises on an existing key unless `overwrite=True`). `passwords.py` (hashing helpers), `cookies_util.py`, SDK wrappers (`wa_util.py`, `ytdlp_util.py`) with retries and normalisation.
+- Factories with env fallbacks for multi-provider things (MCP-HUB): a **registry dict** maps provider name -> class/module/env-var names; `create_llm()` and `create_embeddings()` read the provider from env, fall back to env vars for model and API key, and raise a clear `ValueError` when neither exists.
+
+## 25. Models
+
+- Pure pydantic: validation and derivations only; **no redis, requests or settings imports.**
+- Domain enums in `models/enums.py` (`class X(str, Enum)`, always read `.value` explicitly).
+- Request models and stored records are different classes (`OptionFields`/`DownloadRequest` vs `DownloadJob`/`DownloadItem`); views (`JobView.build(job, items)`, `SubscriptionView.of(sub)`) strip internals such as `owner`.
+- **Cross-field defaults go in `@model_validator(mode="after")`**, never in field defaults (class-body defaults run once at class creation: `expiry: float = timestamp + ttl` becomes `0.0 + ttl`).
+- Normalise on input (emails lower-cased, quality strings like `1080p`/`320k`), validate by format family, use `HttpUrl`/regex for URLs and emails.
+- **Derive, do not store, what can be derived**: job status is computed from item statuses (`derive_job_status`); counts like `seen_count` are computed on read.
+- Factories (`TaskStatus.finished(...)`, `WAHASendResult.from_waha(resp)`); use aliases for reserved words (`from_` with alias `"from"`, serialise with `by_alias=True`).
+- Never persist plaintext secrets in a model: hashes only (`api_key_hash`, `password_hash`, `hashed_otp`).
+
+## 26. Services
+
+- Classes with a module-level singleton (`download_manager`, `otp_service`, `quota_service`, `user_service`, `cache_service`), re-exported from `services/__init__.py`. They hold the business rules: state machines, cooldowns, quotas, locks, cache policy, multi-key Redis flows.
+- **Public methods that touch user data take `owner`** (or `user_id`); in a multi-tenant mode other owners' records raise `NotFoundError` (not Forbidden, so existence is not revealed); `owner=None` means unscoped (admin/system).
+- **The only writer of a piece of state is one service** (`tracking.write_status` is the only writer of the task tracker; a direct `task_tracker.set` elsewhere is a violation). Reads go through the same module.
+- Services never raise to the HTTP layer with framework exceptions; they raise `ServiceError` subclasses (section 27).
+- Side-effect helpers that must not break the main flow (analytics counters, webhooks, cache writes) are **fire-and-forget and never raise**: wrap, log, continue.
+- Background pollers (`poll_all`) never raise and are no-ops in maintenance mode; they use per-item locks with TTL as an optimisation and **atomic claims (`SADD`, `SET NX`) before doing the work**.
+- Idempotent writes: retries re-run the same job id, so writers use `overwrite=True`; counters increment **only after success** (quota, usage), so a retry that finally succeeds counts once.
+
+## 27. Error model
+
+- `services/errors.py`: `ServiceError` base plus `NotFoundError` (404), `ConflictError` (409), `InvalidRequestError` (422), `UpstreamError` (502), `ForbiddenError` (403), `RateLimitedError` (429), `UnavailableError` (503), base = 400.
+- Services raise them; **`create_app()` registers exception handlers that map them to JSON `{"detail": "..."}`** (one `_handler(status)` factory) plus handlers for `redis.exceptions.ConnectionError/TimeoutError` -> 503 "unavailable". Routers contain no try/except for expected errors.
+- Expected outcomes inside tasks are **recorded, not raised** (failed/paused/cancelled/quota_blocked states), so the queue never retries by itself; unexpected errors are recorded in the tracker, then re-raised unchanged so Huey requeues.
+- Friendly error text for end users (`friendly_error(exc)`): map third-party messages to short actions ("Sign in to confirm you're not a bot" -> "needs cookies"), never raw tracebacks.
+
+## 28. Background tasks (Huey)
+
+- **One `RedisHuey` instance per process role** in `tasks/tasks.py`, re-exported by `tasks/__init__.py`. If you move it, update both the compose `command:` and the re-export. Consumer: `huey_consumer tasks.huey -k thread -w N`.
+- **Tasks are thin**: gate (quota/limits) -> do the one external action -> write status -> raise on failure. All logic lives in services.
+- **Every task takes `user_id`/`owner` as its first parameter** and scopes keys with it (`HUEY_TASK_TRACKER:<user_id>:<job_id>`); the untracked dev utility is the explicit exception.
+- Get the job id inside a task with `@huey.task(context=True)` and `task.id`; capture it at enqueue time from `result.task.id`. The id is stable across retries.
+- **Retries:** either Huey (`retries=`, `retry_delay=` from `TaskSettings`) with the failure recorded then re-raised, or scheduled by the runner (`dispatcher.enqueue_item(..., delay=...)`) when the outcome is recorded rather than raised.
+- **Stale-run protection:** every (re)queue gets a fresh `token`; a task whose token no longer matches exits as stale. Cross-process concurrency slots are `<item_id>:<run_id>` entries in a zset with a heartbeat key with TTL; dead holders are reclaimed.
+- Periodic tasks (`@huey.periodic_task(crontab(...))`) for reconcile, polling and sweeps; the reconcile task also publishes a worker heartbeat (`P:WORKER:HEARTBEAT`) that `/api/health` reads. `on_startup` runs once per worker thread: guard it with an event.
+- Testing: `TASK_IMMEDIATE=true`, fake Redis; run tasks with `.s(...).execute()`, **never call a task function directly** (a direct call enqueues to the real queue and a real consumer runs it).
+- Huey facts to remember: results are pickled (use Huey APIs, not hand parsing); `huey.storage.peek_data()` returns the `EmptyData` **class** for unknown ids (compare with `is not EmptyData`); a task returns a `Result` wrapper when called.
+
+## 29. API layer (FastAPI)
+
+- **`create_app()` factory** in `api/main.py`: settings, `lifespan`, CORS, exception handlers, optional middleware, routers under `/api`, static mount, page routes. `app = create_app()` at the bottom; `import tasks` inside so the dispatcher registers.
+- **`lifespan` startup**: attach logs, ensure directories, start the live-settings watcher, validate Redis, run `reconcile()` to heal stale records, log the mode; a failure logs an error but the process still starts (health reports degraded).
+- `api/routers/<domain>.py` with an `APIRouter` per domain (`system`, `info`, `downloads`, `events`, `library`, `stream`, `cookies`, `admin`, `lyrics`, `subscriptions`, ...), all included with `prefix="/api"`; admin routes split into an open router (status/sign-in) and a `guarded` router behind a `superadmin` dependency.
+- **`api/deps.py` holds request-scoped dependencies**: `Owner = Annotated[str | None, Depends(_owner)]`, `admin_only`, `superadmin`, `rate(bucket, limit)` (per-IP per-minute limit as a dependency), `client_ip(request)`, `attachment(filename)` (RFC 5987 `Content-Disposition`), visitor middleware (anonymous HttpOnly visitor cookie that scopes queues, bans, analytics).
+- `api/schemas.py`: request/response schemas only for the HTTP boundary.
+- Health: `GET /api/health` reports `ok` or `degraded` (Redis, worker heartbeat, ffmpeg/JS runtime, disk) and is polled by the UI and containers; successful health access lines are filtered from logs.
+- Live updates: SSE endpoint with a polling fallback; the generator is async and offloads blocking reads; snapshots carry only unfinished jobs (finished ones are fetched on demand).
+- Static files served with `Cache-Control: no-cache` (ETag revalidation) so edits show immediately; HTML shell routes return the same file for client-routed paths.
+- Endpoints that block (Redis, files) are plain `def`; never run blocking code on the event loop.
+- Content from users is never trusted as a path: `safe_path` rejects anything escaping the root (and in server mode any dot segment); downloads use hard-coded server-side folders.
+
+## 30. Redis state patterns
+
+- **Key names:** `PREFIX:ENTITY:<id>` with a configurable global prefix (`P:JOB:<id>`, `P:ITEM:<id>`, `P:OWNER_JOBS:<owner>`, `QUOTA:DAILY:<user>`, `OTP:<user>:<cc><phone>`, `USER:<id>`). Put the window/kind **first** so a `SCAN` pattern selects what you want. UPPER_SNAKE segments. **No PII or secrets in key names**: index by `sha256(email)` / `sha256(api_key)`.
+- **Records:** a hash with **one JSON value per field**, so workers can patch `percent`/`speed` without racing the API; single JSON string for small TTL'd records (OTP, cache entries).
+- **Transitions:** change status only through an optimistic `WATCH/MULTI` helper (`transition_item(id, allowed_from, updates, expect_token=)`); never read-modify-write.
+- **Indexes:** zsets by created time (`P:JOBS`, `P:OWNER_JOBS:<o>`), lists for ordered children, sets for "seen" ids; delete the indexes together with the record (including when the plaintext key is unknown: keep the hash).
+- **TTL as lazy reset:** quota/usage records expire at the window end (+ a small buffer), `window_end` in the record is the authority; every rewrite re-claims the **remaining** TTL (floor 1 s), never the store's default, so a dying record is not resurrected.
+- **`SCAN`/`KEYS` never on request paths**, only in admin/maintenance jobs; real querying needs a database.
+- A progress write after a delete must not resurrect the record: patch helpers check existence and undo.
+- Counters/analytics: fire-and-forget Redis counters (`P:STAT:D:<day>`, HyperLogLog for visitors, capped lists for recent failures).
+- Locks: `SET NX` with TTL; claim before work, release on refusal.
+- Reconcile on startup and periodically: heal stale `downloading` items, expired slots, orphan directories.
+
+## 31. Security patterns used across these repos
+
+- Passwords: bcrypt (human strings) or scrypt with `:` separators in the env var (Docker Compose may interpolate `$`). API keys: random, prefixed (`wms_...`), **shown once**, stored as sha256 only; the asymmetry is intentional (a fast hash for high-entropy keys on the hot path, a slow hash for passwords). Rotation kills the old key instantly through the stored hash.
+- OTP: HMAC-SHA256 with a **pepper from settings** (a key name is not a secret), attempt counting and lockout, expiry, one active code per (user, subject), **persist the record only after the send succeeded**, compare with `hmac.compare_digest`, never log the code.
+- Webhooks in: HMAC verification (`X-Webhook-Hmac`, constant-time). Webhooks out: one POST per finish (dedupe key = status + latest `finished_at`, `SET NX`), daemon thread, 10 s timeout, never raises.
+- Admin: username + scrypt hash from `.env`, session token in Redis (`P:ADMIN:<token>`), lockout counters per IP, IP bans, per-IP minute rate limits as dependencies.
+- Multi-tenant modes: every server branch behind one switch (`get_settings().server.mode` / `access_service.server_mode`); **personal-mode behaviour must never change because of server-mode code.** Visitors only ever see their own records; files for visitors live under a per-job folder and expire; account views never fall back to the owner's credentials.
+- Never build a feature that makes the server a credential collector (no "type your Google password here" browser); use pairing codes plus an extension/OAuth with the operator's own client.
+- Cookie jars and similar: validate format, keep only needed domains, atomic write with 0600, expose status (counts/flags), **never values**.
+- Sandboxing: file tools are restricted to a data directory (`DATASTORE_DIR`), library paths go through `safe_path`.
+
+## 32. Docker and Compose conventions
+
+- One image per project (`image: <name>`), services `redis`/`valkey`, `huey`, `app` (+ optional external services such as WAHA, MCP servers) built from the same Dockerfile. `uv sync --frozen --no-dev --no-install-project` with a cache mount; the venv lives in the image at `/app/.venv` and **is never hidden by mounting the repo root over `/app`**; `PATH` includes the venv; run `uvicorn`/`huey_consumer` directly, not `uv run` (it would re-sync dev deps at start).
+- Dev loop: source folders mounted read-only (`./api:/app/api:ro`, `./configs`, `./models`, `./modules`, `./services`, `./tasks`, `./web`, `main.py`); **code change -> `docker compose restart app huey`; `.env` change -> `docker compose up -d`; only dependency/Dockerfile changes need `--build`.** Mount order matters (a single-file mount must come after the directory it lands in).
+- `env_file: [.env]` plus explicit `environment:` overrides for container-internal values (`REDIS_URL=redis://redis:6379/0`, `API_HOST=0.0.0.0`, `PYTHONPATH=/app`, `LOG_ROLE=api|worker`).
+- Healthchecks on every service (redis `ping`, app `/api/health` or `/ping`); `depends_on: condition: service_healthy`; escape `$$VAR` in healthcheck commands; `restart: unless-stopped`; `ulimits: nofile` raised for download workers; `init: true`; timezone set (`TZ=Asia/Kolkata`) where the product needs it.
+- Shared config with a YAML anchor (`x-common: &common`) when several services share build, env, volumes and network (MCP-HUB); a shared `caddy` network for services behind the reverse proxy.
+- Persistent volumes for Redis (`appendonly yes`), downloads, logs and cookies; `.dockerignore` excludes `.venv`, `.git`, `.idea`, runtime dirs, sensitive session data and secrets, and stays in sync with new runtime dirs.
+- Runtime dependencies that the library vendors but cannot ship (ffmpeg, a supported Node runtime) are installed/copied in the Dockerfile and checked by `/api/health`.
+- Windows/WSL caution: do not run `uv` from WSL in a checkout whose `.venv` is a Windows venv (it rebuilds the venv and deletes packages); run it from the OS that created it. Docker commands go through WSL Docker.
+
+## 33. Testing and quality gates
+
+- `pytest` with `testpaths = ["tests"]`, `pythonpath = ["."]`, a `live` marker deselected by default (`addopts = "-ra -m 'not live'"`); tests mirror the layers (`tests/test_api.py`, `test_downloader.py`, `test_config.py`, ...).
+- `conftest.py` pins the environment: `TASK_IMMEDIATE=true`, `SERVER_MODE=false` (a developer `.env` must not leak into tests), `LOG_TO_FILE=false`, a **fresh fake Redis per test** (`fakeredis`), the fake dispatcher, and a scripted fake of the third-party SDK (`FakeYDL`, which also fails on use-after-close).
+- `ruff` is the linter: `line-length = 120`, `select = ["E","F","W","I","B","UP"]`, documented ignores, `known-first-party = ["api","configs","models","modules","services","tasks","tests"]`. Run `uv run ruff check .` and `uv run pytest` before every commit.
+- Verify "I fixed it" with: grep the whole repo for old names, restart the relevant container, update the docs; for UI modules, `node --check` is not enough: **grep for removed function names and exercise the flow in a browser** (ES modules fail only when the call runs).
+- Test failures that a pure unit test cannot see (CDN quirks, real YouTube) go in `-m live` tests.
+
+## 34. Documentation discipline (non-negotiable)
+
+- **`AGENTS.md` is the source of truth for architecture, layering and hard rules; `README.md` is for users and operators; `.env.sample` documents every variable.** If code and AGENTS.md disagree, fix one before continuing.
+- **Rule 0.1: update docs side by side with code in the same change.** Mapping: setting -> AGENTS settings section + README env table + `.env.sample`; client -> clients section + `configs/clients.py` docstring; service -> services table + `services/__init__.py`; model -> models section; task -> tasks section; endpoint -> README API table; container/volume/build -> compose, Dockerfile, Docker section; new gotcha -> **Learned pitfalls with the reason**.
+- AGENTS.md sections used everywhere: what this is, layered architecture and placement rules, config system, clients, services table (file, singleton, responsibility, keys), models, tasks/conventions, run/containers/tests, UI modules, modes, **numbered learned pitfalls**, roadmap/current phase, "things to confirm before I fixed it".
+- Pitfalls are numbered, specific and carry the cause ("`task_data` is truthy for unknown ids because `EmptyData` is a class"), so the next agent does not repeat them.
+- Never commit secrets; `.env`, cookies, sessions and downloads are gitignored.
+
+## 35. Code style
+
+- Google-style docstrings (Args/Returns/Raises), `from __future__ import annotations`, `lower_snake_case`, type hints everywhere, a **module docstring at the top of every file** that states its purpose, rules and usage.
+- Small named constants instead of magic numbers; defaults come from settings, not literals scattered in code.
+- Comments explain **why** (a verified CDN quirk, a Redis race) and carry the date or evidence when it was learned from a bug; no commented-out code.
+- No stdlib-shadowing or junk packages (`python-redis`, `logging`, `uuid` from PyPI).
+- Prefer explicit over clever; one responsibility per function; tables and checklists in docs beat prose.
+
+## 36. Agent/LLM platform patterns (MCP-HUB)
+
+- **Capability servers:** one **FastMCP** server per capability (`mcps/mcp_sql.py`, `mcp_downloader.py`, `mcp_fs.py`), each with a `/health` custom route, its own port and compose service, registered in one `MCP_TOOLS` dict (`url` + `transport: streamable-http`, or `command` + `args` + `env` for stdio).
+- **LangChain tools** live in `modules/tools/<category>.py` and are re-exported/assembled by `get_*_tools()`; tools return structured dicts (`{"ok": bool, ...}` or `{"success": true, "id": job_id}`); long work is queued through Huey and returns a **job id** immediately plus a status tool.
+- **Agent orchestrator class** (`MCPAgentModule`) initialised in the FastAPI `lifespan` (`await agent.init()`), loads MCP tools + local tools + LLM + system prompt + trimmed chat history; one `invoke_agent()` entry point.
+- **Provider registries** (LLM and embeddings): registry dict + factory + env fallbacks (section 24).
+- **System prompts are code** (`modules/system_prompts/*.py`): they list every tool, the critical rules (always call the datetime tool before scheduling; share job ids; check a table exists before using it; embed then query), and examples. **Adding or changing a tool means updating the prompt in the same change.**
+- Safety: file tools sandboxed to `DATASTORE_DIR`; destructive tools (`flush_database`) are described with a warning; prefer structured tools over raw SQL; chat history capped (30 messages) and cleared on request/shutdown.
+- Health/debug guide per failure class (agent not responding, tool failing, SQLite errors, background task never completes, file errors, embedding errors) is part of AGENTS.md.
+
+## 37. New project skeleton (copy this)
+
+```
+project/
+  AGENTS.md  README.md  .env.sample  .gitignore  .dockerignore  .python-version
+  pyproject.toml  uv.lock  Dockerfile  compose.yml  main.py          # main.py: `worker | api | dev` subcommands
+  configs/    __init__.py  config.py  clients.py                     # settings + client singletons
+  modules/    __init__.py  logger.py  generics.py  redis_util.py     # generic helpers only
+  models/     __init__.py  enums.py  <domain>.py                     # pydantic, pure data
+  services/   __init__.py  errors.py  dispatch.py  <domain>.py       # business logic, singletons
+  tasks/      __init__.py  tasks.py                                  # Huey instance + thin tasks
+  api/        __init__.py  main.py  deps.py  schemas.py  routers/    # FastAPI
+  web/        index.html  static/{css,js}                            # or templates/ + static/ (Jinja, see THEME.md)
+  tests/      conftest.py  fakes.py  test_*.py
+  logs/  downloads/  cookies/                                        # runtime dirs, gitignored, in .dockerignore
+```
+
+Bootstrap checklist for a new project:
+1. Read `THEME.md` (front end) and this file; create the skeleton and `AGENTS.md` (sections as in 34) **before** writing features.
+2. `configs`: settings per domain with prefixes, aggregate, `get_settings()`, `.env.sample`.
+3. `modules/logger.py`, `configs/clients.py` (lazy redis/DB), `services/errors.py`, error handlers in `create_app()`.
+4. `lifespan` with startup validation and reconcile; `/api/health`.
+5. Models and enums, then services, then thin tasks, then routers.
+6. Compose with redis, app, huey (healthchecks, volumes, env override); `.dockerignore`.
+7. Tests: conftest pins env, fake redis, fake dispatcher; ruff config; `uv run pytest` green.
+8. Part I checklist (sections 4 to 15, 18) applied: auth, validation, rate limits, headers, timeouts, secrets.
+9. README: features, quickstart, env table, API table, layout, development loop, roadmap, security notes.
+
+## 38. Structure conformance checklist (for reviews of my own projects)
+
+- [ ] Layers and import direction respected (no `services` -> `tasks`/`api`, no `configs` -> `models`, no logic in `tasks`/`api`)?
+- [ ] Settings per domain with prefixes, absolute `.env`, aggregate, `get_settings()`, `.env.sample` and README table updated?
+- [ ] Clients are lazy `lru_cache` singletons; none built ad hoc; test override exists?
+- [ ] Models pure; enums in `models/enums.py`; everything re-exported through `__init__.py` with `__all__`?
+- [ ] Services are class + singleton; expected failures raise `ServiceError` subclasses mapped in `create_app()`?
+- [ ] Tasks thin, `owner/user_id` first, state recorded, retries deliberate, no direct task calls in tests?
+- [ ] Redis keys namespaced, window/kind first, no PII in key names, no `SCAN` on request paths, transitions via WATCH/MULTI?
+- [ ] Multi-tenant scoping (`owner`) on every read/write; not-found instead of forbidden for foreign records?
+- [ ] AGENTS.md and README updated in the same change; new gotcha added to Learned pitfalls?
+- [ ] Docker: venv not shadowed, healthchecks, env override for container hosts, restart/`--build` rules documented?
+- [ ] ruff + pytest green; live tests separated; `conftest` pins mode/env?
+
+## 39. Learned pitfalls (generic, from the three repos)
+
+1. Relative `env_file` breaks when the working directory differs: use an absolute path.
+2. Generic env names (`API_KEY`, `HOST`, `DEBUG`, `PORT`) miss when a class uses `env_prefix`; doubled prefixes (`API_API_PORT`) come from naming the field `api_port`.
+3. Never name a prefix-less settings field after a POSIX env var (`USER`, `PATH`, `HOME`...): the real environment overrides your default and the value differs between host and container.
+4. Pydantic class-body defaults are evaluated once: use `model_validator(mode="after")` for cross-field defaults.
+5. `decode_responses=True` crashes on binary data (Huey pickles); use Huey APIs or a raw client.
+6. Calling a Huey task function enqueues it to the real queue; use `.s(...).execute()` in tests.
+7. `huey.storage.peek_data()` returns the `EmptyData` class for unknown ids (truthy): compare identity.
+8. Count a quota/usage **after** success; persist an OTP **after** the send succeeded; never let a post-success bookkeeping error trigger a re-send (log, do not re-raise).
+9. A stale task must not free a newer run's slot: key slots by run, not item.
+10. A progress/update write after a delete must not resurrect the record.
+11. Never use a context-managed client after its `with` block ends (a closed session silently reopens and leaks sockets until "Too many open files"); keep every call inside the block and add a test double that fails on use-after-close.
+12. Docker: `$$VAR` escapes in healthchecks; mount order matters for file-over-directory; never mount the repo over the image's venv; raise `nofile` for socket-heavy workers.
+13. Keep password hashes free of `$` when they live in `.env` read by Compose (use `:` separators).
+14. `Content-Disposition` with user-named files must be RFC 5987-encoded or non-Latin names crash.
+15. Server-side files for multi-tenant jobs must be per job; never let two visitors write the same path.
+16. A removed function name only fails when called (ES modules, dynamic Python): grep for the old name and run the flow before committing.
+17. Heavy per-request work in a hot path (bcrypt on every API call) is a bug: use a fast hash for high-entropy keys, a slow one for passwords.
+18. When a third-party tool needs a runtime the base image lacks or ships unsupported (Node for yt-dlp), install the supported one in the Dockerfile and make health report it.
+19. Mirror-image pairs (`RedisStringUtil` / `RedisHashUtil`) are siblings: static helpers on one do not exist on the other; check before calling.
+20. Hidden/background browser tabs pause animations and `requestAnimationFrame`: test UI timing in a visible tab.
 
 ---
 
